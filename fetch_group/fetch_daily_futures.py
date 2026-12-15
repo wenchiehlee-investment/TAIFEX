@@ -19,7 +19,9 @@ from __future__ import annotations
 import csv
 import json
 import sys
+import time
 import urllib.request
+from urllib.error import URLError
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,10 +42,40 @@ COLUMNS = API_COLUMNS + ["download_timestamp", "process_timestamp"]
 KEY_COLS = ("Date", "Contract", "ContractMonth(Week)", "TradingSession")
 
 
-def fetch_api(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp)
+def fetch_api(url, attempts=3):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+                if not raw.strip():
+                    raise ValueError(f"TAIFEX API returned an empty body (HTTP {resp.status})")
+                try:
+                    data = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    content_type = resp.headers.get("Content-Type", "unknown")
+                    preview = raw[:200].decode("utf-8", "replace").replace("\n", " ")
+                    raise ValueError(
+                        f"TAIFEX API returned non-JSON content (HTTP {resp.status}, "
+                        f"Content-Type {content_type}, body prefix {preview!r})"
+                    ) from exc
+                if not isinstance(data, list):
+                    raise ValueError(f"TAIFEX API returned {type(data).__name__}; expected a JSON list")
+                return data
+        except (URLError, TimeoutError, ValueError) as exc:
+            last_error = exc
+            if attempt == attempts:
+                break
+            delay = 5 * attempt
+            print(
+                f"TAIFEX API attempt {attempt}/{attempts} failed: {exc}; "
+                f"retrying in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+    raise RuntimeError(f"TAIFEX API request failed after {attempts} attempts: {last_error}") from last_error
 
 
 def main():
