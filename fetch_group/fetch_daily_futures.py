@@ -45,7 +45,7 @@ KEY_COLS = ("Date", "Contract", "ContractMonth(Week)", "TradingSession")
 def fetch_api(url, attempts=3):
     last_error = None
     for attempt in range(1, attempts + 1):
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 raw = resp.read()
