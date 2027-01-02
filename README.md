@@ -1,5 +1,11 @@
 # TAIFEX
 
+## 入口
+
+[專案索引](MASTER_INDEX.md) · [欄位定義](raw_column_definition_TAIFEX.md) · [原始資料](data) · [抓取腳本](fetch_group)
+
+## 專案說明
+
 台灣期貨交易所（TAIFEX）公開資料管線：期貨每日行情（含盤後/夜盤時段）與三大法人
 期貨交易/未平倉，經 TAIFEX OpenAPI 每日抓取、逐日累積（OpenAPI 只提供最新交易日，
 無歷史查詢），同步到 GoogleSheet.Banks（開盤前簡報 --pre-market）與 biztrends.TW。
