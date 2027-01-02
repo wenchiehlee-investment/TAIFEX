@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 from urllib.error import URLError
 from datetime import datetime, timedelta, timezone
@@ -30,6 +32,8 @@ sys.stdout.reconfigure(encoding="utf-8")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OUT_CSV = REPO_ROOT / "data" / "raw_taifex_daily_futures.csv"
 API_URL = "https://openapi.taifex.com.tw/v1/DailyMarketReportFut"
+FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
+FINMIND_CONTRACTS = ("TX", "MTX", "TMF", "TE", "TF", "ZEF", "ZFF")
 
 # OpenAPI 回傳的原始欄位（原樣保留）＋我們附加的兩個時間戳
 API_COLUMNS = [
@@ -78,10 +82,100 @@ def fetch_api(url, attempts=3):
     raise RuntimeError(f"TAIFEX API request failed after {attempts} attempts: {last_error}") from last_error
 
 
+def _fmt_num(val):
+    if val is None or val == "":
+        return "-"
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return str(val)
+    if f.is_integer():
+        return str(int(f))
+    return f"{f:g}"
+
+
+def fetch_finmind_fallback(lookback_days=10):
+    """Fallback to FinMind official REST API when TAIFEX OpenAPI is unavailable (e.g. HTTP 403)."""
+    start_date = (datetime.now(timezone(timedelta(hours=8))) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    session_map = {"position": "一般", "after_market": "盤後"}
+    mapped_rows = []
+    for contract in FINMIND_CONTRACTS:
+        params = {
+            "dataset": "TaiwanFuturesDaily",
+            "data_id": contract,
+            "start_date": start_date,
+        }
+        if token:
+            params["token"] = token
+        url = f"{FINMIND_API_URL}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"User-Agent": "TAIFEX-Pipeline/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("status") != 200:
+            raise RuntimeError(f"FinMind API error for {contract}: {payload.get('msg')}")
+        raw_rows = payload.get("data", [])
+        # Match TAIFEX OpenAPI semantics: only include trading dates whose regular day
+        # session ('position') has closed, so downstream consumers never see an incomplete
+        # future date with only an after-hours row.
+        completed_dates = {r.get("date") for r in raw_rows if r.get("trading_session") == "position"}
+        for r in raw_rows:
+            if r.get("date") not in completed_dates:
+                continue
+            tsess = r.get("trading_session", "")
+            vol = int(r.get("volume") or 0)
+            no_trade = vol == 0 and float(r.get("open") or 0) == 0 and float(r.get("close") or 0) == 0
+            spread_per = r.get("spread_per")
+            pct_str = "-" if (no_trade or spread_per is None) else f"{float(spread_per):.2f}%"
+            if tsess == "after_market":
+                settle_str = "NULL"
+                oi_str = "-"
+            else:
+                sp = float(r.get("settlement_price") or 0)
+                settle_str = "-" if sp == 0 else _fmt_num(sp)
+                oi_str = str(int(r.get("open_interest") or 0))
+            bid = float(r.get("best_bid") or 0)
+            ask = float(r.get("best_ask") or 0)
+            mapped_rows.append({
+                "Date": str(r.get("date", "")).replace("-", ""),
+                "Contract": str(r.get("futures_id", contract)),
+                "ContractMonth(Week)": str(r.get("contract_date", "")).strip(),
+                "Open": "-" if no_trade else _fmt_num(r.get("open")),
+                "High": "-" if no_trade else _fmt_num(r.get("max")),
+                "Low": "-" if no_trade else _fmt_num(r.get("min")),
+                "Last": "-" if no_trade else _fmt_num(r.get("close")),
+                "Change": "-" if no_trade else _fmt_num(r.get("spread")),
+                "%": pct_str,
+                "Volume": str(vol),
+                "SettlementPrice": settle_str,
+                "OpenInterest": oi_str,
+                "BestBid": "-" if bid == 0 else _fmt_num(bid),
+                "BestAsk": "-" if ask == 0 else _fmt_num(ask),
+                "HistoricalHigh": "",
+                "HistoricalLow": "",
+                "TradingHalt": "",
+                "TradingSession": session_map.get(tsess, tsess),
+                "Volume(ExecutionsAmongSpreadOrderAndSingleOrderOnly)": "",
+            })
+    if not mapped_rows:
+        raise RuntimeError("FinMind fallback returned 0 completed futures rows")
+    return mapped_rows
+
+
 def main():
     ts = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S CST")
-    data = fetch_api(API_URL)
-    print(f"OpenAPI 回傳 {len(data)} 列（日期 {sorted({r.get('Date') for r in data})}）")
+    source_label = "OpenAPI"
+    try:
+        data = fetch_api(API_URL)
+    except RuntimeError as exc:
+        print(
+            f"TAIFEX OpenAPI unavailable ({exc}); falling back to FinMind TaiwanFuturesDaily",
+            file=sys.stderr,
+            flush=True,
+        )
+        data = fetch_finmind_fallback()
+        source_label = "FinMind fallback"
+    print(f"{source_label} 回傳 {len(data)} 列（日期 {sorted({r.get('Date') for r in data})}）")
 
     existing_keys = set()
     existing_rows = []

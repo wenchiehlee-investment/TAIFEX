@@ -14,14 +14,32 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import sys
+import urllib.parse
 import urllib.request
+from urllib.error import URLError
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
+FINMIND_INST_CONTRACTS = (
+    ("TX", "臺股期貨"),
+    ("MTX", "小型臺指期貨"),
+    ("TMF", "微型臺指期貨"),
+    ("TE", "電子期貨"),
+    ("TF", "金融期貨"),
+    ("ZEF", "小型電子期貨"),
+    ("ZFF", "小型金融期貨"),
+)
+FINMIND_INVESTOR_MAP = {
+    "自營商": "自營商",
+    "投信": "投信",
+    "外資": "外資及陸資",
+}
 
 SOURCES = [
     (
@@ -70,8 +88,73 @@ def normalize_csv_rows(data, out_csv):
     return [dict(zip(target, [v.strip() for v in d["__csv_values__"]])) for d in data]
 
 
+def fetch_finmind_institutional_fallback(lookback_days=10):
+    """Fallback to FinMind official REST API for per-contract institutional futures data."""
+    start_date = (datetime.now(timezone(timedelta(hours=8))) - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    token = os.environ.get("FINMIND_TOKEN", "").strip()
+    mapped = []
+    for futures_id, contract_code in FINMIND_INST_CONTRACTS:
+        params = {
+            "dataset": "TaiwanFuturesInstitutionalInvestors",
+            "data_id": futures_id,
+            "start_date": start_date,
+        }
+        if token:
+            params["token"] = token
+        url = f"{FINMIND_API_URL}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"User-Agent": "TAIFEX-Pipeline/1.0", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("status") != 200:
+            raise RuntimeError(f"FinMind institutional API error for {futures_id}: {payload.get('msg')}")
+        for r in payload.get("data", []):
+            inv = r.get("institutional_investors", "")
+            long_vol = int(r.get("long_deal_volume") or 0)
+            short_vol = int(r.get("short_deal_volume") or 0)
+            long_val = int(r.get("long_deal_amount") or 0)
+            short_val = int(r.get("short_deal_amount") or 0)
+            long_oi = int(r.get("long_open_interest_balance_volume") or 0)
+            short_oi = int(r.get("short_open_interest_balance_volume") or 0)
+            long_oi_val = int(r.get("long_open_interest_balance_amount") or 0)
+            short_oi_val = int(r.get("short_open_interest_balance_amount") or 0)
+            mapped.append({
+                "Date": str(r.get("date", "")).replace("-", ""),
+                "ContractCode": contract_code,
+                "Item": FINMIND_INVESTOR_MAP.get(inv, inv),
+                "TradingVolume(Long)": str(long_vol),
+                "TradingValue(Long)(Thousands)": str(long_val),
+                "TradingVolume(Short)": str(short_vol),
+                "TradingValue(Short)(Thousands)": str(short_val),
+                "TradingVolume(Net)": str(long_vol - short_vol),
+                "TradingValue(Net)(Thousands)": str(long_val - short_val),
+                "OpenInterest(Long)": str(long_oi),
+                "ContractValueofOpenInterest(Long)(Thousands)": str(long_oi_val),
+                "OpenInterest(Short)": str(short_oi),
+                "ContractValueofOpenInterest(Short)(Thousands)": str(short_oi_val),
+                "OpenInterest(Net)": str(long_oi - short_oi),
+                "ContractValueofOpenInterest(Net)(Thousands)": str(long_oi_val - short_oi_val),
+            })
+    return mapped
+
+
 def append_dedup(url, out_csv, key_cols, ts):
-    data = normalize_csv_rows(fetch_api(url), out_csv)
+    try:
+        data = normalize_csv_rows(fetch_api(url), out_csv)
+    except (URLError, TimeoutError) as exc:
+        if out_csv.name == "raw_taifex_institutional_futures.csv":
+            print(
+                f"{out_csv.name}: TAIFEX OpenAPI unavailable ({exc}); falling back to FinMind",
+                file=sys.stderr,
+                flush=True,
+            )
+            data = fetch_finmind_institutional_fallback()
+        else:
+            print(
+                f"{out_csv.name}: TAIFEX OpenAPI unavailable ({exc}); skipping general summary",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
     if not data:
         print(f"{out_csv.name}: API 回傳空，跳過")
         return
